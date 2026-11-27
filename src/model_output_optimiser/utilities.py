@@ -8,8 +8,8 @@ import numpy as np
 
 from app_utilities.numbers import get_optimal_uintype
 
-from .datatypes import NumpyNumber
-from .exceptions import BoundError, FeatureMismatchError, ShapeError
+from .datatypes import NumpyNumber, NonzeroConstraintSpecifier, NumpyInt
+from .exceptions import BoundError, ElementsNotFoundError, FeatureMismatchError, ShapeError, NConstraintsError
 
 
 def validate_bounds(
@@ -180,16 +180,16 @@ def scale_data_to_bounds[T: int, U: int, V: np.floating](
     if bounds_diff_0_mask.any():
         raise ZeroDivisionError(
             'Upper and lower bounds are the same at positions ' \
-            f'{", ".join(bounds_diff_0_mask.nonzero()[0])}.'
+            f'{", ".join(bounds_diff_0_mask.nonzero()[0].astype(np.str_))}.'
         )
     else:
         return data / bounds_diff
 
 
-def generate_numeric_combinations(
-    n: int | np.integer,
-    k: int | np.integer,
-) -> np.ndarray[tuple[int, int], np.dtype[np.uint]]:
+def generate_numeric_combinations[T: NumpyInt](
+    n: NumpyInt,
+    k: T,
+) -> np.ndarray[tuple[int, T], np.dtype[np.uint]]:
 
     """
     Generate all possible combinations of `k` distinct elements chosen from the range 
@@ -249,16 +249,20 @@ def generate_numeric_combinations(
             message=f'No combinations possible as {n = } < {k = }.',
             category = UserWarning,
         )
-    return np.fromiter(
-        itertools.combinations(np.arange(n, dtype = dtype), k),
-        count = n_combinations,
-        dtype = np.dtype((dtype, k)),
-    )
+        return np.zeros(shape = (0, k), dtype = dtype)
+    elif n_combinations == 1:
+        return np.arange(n, dtype = dtype)[None]
+    else:
+        return np.fromiter(
+            itertools.combinations(np.arange(n, dtype = dtype), k),
+            count = n_combinations,
+            dtype = np.dtype((dtype, k)),
+        )
 
 
 def generate_bounds_combinations[T: int, U: np.floating](
     bounds: Mapping[str, tuple[NumpyNumber, NumpyNumber]] | np.ndarray[tuple[T, Literal[2]], np.dtype[np.number]],
-    nonzero_constraints: Iterable[tuple[Sequence[str], int]],
+    nonzero_constraints: Iterable[NonzeroConstraintSpecifier],
     feature_names: Sequence[str] | None = None,
     dtype: type[U] = np.float32,
 ) -> np.ndarray[tuple[int, T, Literal[2]], np.dtype[U]]:
@@ -279,10 +283,10 @@ def generate_bounds_combinations[T: int, U: np.floating](
         The lower and upper bounds for each feature. If a dictionary is provided, keys 
         are feature names and values are (min, max) tuples. If an array is provided, 
         `feature_names` must also be given.
-    nonzero_constraints : Iterable of tuple[Sequence[str], int]
-        An iterable of constraints. Each constraint is a tuple of (feature_names, k), 
-        where exactly `k` features from the given Sequence must have nonzero bounds in 
-        each combination.
+    nonzero_constraints : Iterable of NonzeroConstraintSpecifiers
+        An iterable of constraints. Each constraint is a tuple of (feature_names, 
+        Iterable[k]), where exactly `k` features from the given Sequence must have 
+        nonzero bounds in each combination.
     feature_names : Sequence[str] or None, optional
         The names of the features, required if `bounds` is provided as an ndarray.
     dtype : type, default=np.float32
@@ -303,7 +307,7 @@ def generate_bounds_combinations[T: int, U: np.floating](
     Examples
     --------
     >>> bounds = {'a': (0, 1), 'b': (0, 2), 'c': (0, 3)}
-    >>> nonzero_constraints = [(['a', 'b'], 1)]
+    >>> nonzero_constraints = [(['a', 'b'], [1])]
     >>> generate_bounds_combinations(bounds, nonzero_constraints)
     array([[[0., 1.], [0., 0.], [0., 3.]],
            [[0., 0.], [0., 2.], [0., 3.]]], dtype=float32)
@@ -322,6 +326,7 @@ def generate_bounds_combinations[T: int, U: np.floating](
     - The output dtype is determined by the `dtype` parameter.
     """
 
+    # normalise bounds and feature names
     if isinstance(bounds, Mapping):
         feature_names_arr = np.array([*bounds.keys()], dtype = np.str_)
         bounds = np.array([*bounds.values()], dtype = dtype)
@@ -332,52 +337,115 @@ def generate_bounds_combinations[T: int, U: np.floating](
         bounds = bounds.astype(dtype)
 
     n_bounds = bounds.shape[0]
+
+    # if there are no constraints, return the original bounds in 3D
     if not nonzero_constraints:
         return bounds[None]
 
-    for n, (constrained_ings, k) in enumerate(nonzero_constraints):
+    for n, (constrained_bounds, ns_nonzero_bounds) in enumerate(nonzero_constraints):
         # finding mask of features involved in current constraint
-        bound_locs = np.isin(feature_names_arr, constrained_ings)
-        n_nonzero_bounds = bound_locs.sum()
+        ns_nonzero_bounds = {*ns_nonzero_bounds}
+        if not ns_nonzero_bounds:
+            raise NConstraintsError(
+                f'Empty nonzero constraints iterable at position {n}.'
+            )
+        bound_locs = np.isin(feature_names_arr, constrained_bounds)
+        n_constrained_bounds = bound_locs.sum()
         # checking all constrained features exist
-        if n_nonzero_bounds != len(constrained_ings):
+        if n_constrained_bounds != len(constrained_bounds):
             raise FeatureMismatchError(
                 'some features not recognised in nonzero constraints.'
             )
-        # finding all possible ways to choose `k` features from all `n_nonzero_bounds`
-        # constrained features.
-        bool_combos = generate_numeric_combinations(
-            n_nonzero_bounds,
-            k,
-        )
-        # creating a mask for nonzero bounds in each combination.
-        n_combos = bool_combos.shape[0]
-        n_arange = np.arange(n_combos, dtype = get_optimal_uintype(n_combos))
-        bound_mask = np.zeros((n_combos, n_nonzero_bounds), dtype = np.bool_)
-        bound_mask[n_arange[:,None], bool_combos] = True
 
-        # mapping mask to full feature set
-        bound_locs_2d = bound_locs[None].repeat(n_combos, axis = 0)
-        bound_locs_2d[:,bound_locs] = ~bound_mask
+
+        # --- Build union of masks over all allowed k for *this* constraint ---
+        bound_masks = []
+        for n_nonzero_bounds in ns_nonzero_bounds:
+            if n_nonzero_bounds < 0:
+                raise NConstraintsError(
+                    f'Number of nonzero bounds for nonzero constraint {n} deceeds 0 .'
+                )
+            elif n_nonzero_bounds > n_constrained_bounds:
+                raise NConstraintsError(
+                    f"The number of constrained features {n_constrained_bounds} deceeds"\
+                    f" the number of specified nonzero features {n_nonzero_bounds} for."\
+                    f" nonzero constraint {n}."
+                )
+
+            # indices of features to be nonzero for this k
+            bool_combos_k = generate_numeric_combinations(
+                n_constrained_bounds,
+                n_nonzero_bounds,
+            )
+            n_combos_k = bool_combos_k.shape[0]
+
+            # mask over the constrained features only
+            bound_mask_k = np.zeros(
+                (n_combos_k, n_constrained_bounds),
+                dtype=np.bool_,
+            )
+            n_arange_k = np.arange(
+                n_combos_k,
+                dtype=get_optimal_uintype(n_combos_k),
+            )
+            bound_mask_k[n_arange_k[:, None], bool_combos_k] = True
+            bound_masks.append(bound_mask_k)
+
+        # Concatenate all k-variants for this constraint
+        bound_mask = np.concatenate(bound_masks, axis=0)
+        n_combos_total = bound_mask.shape[0]
+
+        # Map mask to full feature set (True => zero bounds)
+        bound_locs_2d = np.broadcast_to(bound_locs, (n_combos_total, n_bounds)).copy()
+        bound_locs_2d[:, bound_locs] = ~bound_mask  # within group, invert: nonzero -> False, zero -> True
 
         if not n:
-            # initialising combined_bounds_zero_mask on first iteration.
             combined_bounds_zero_mask = bound_locs_2d
         else:
-            # if combined_bounds_zero_mask is already initialised, calculate the 
-            # Cartesian product of the already existing bounds zero mask and the new one,
-            # then reshape it to be 2-dimensional.
             combined_bounds_zero_mask = (
-                np.bitwise_or(combined_bounds_zero_mask[:,None], bound_locs_2d)
+                np.bitwise_or(
+                    combined_bounds_zero_mask[:, None, :],  # (P, 1, T)
+                    bound_locs_2d[None, :, :],              # (1, Q, T)
+                )
                 .reshape(-1, n_bounds)
             )
+
+        
+        # # finding all possible ways to choose `k` features from all `n_nonzero_bounds`
+        # # constrained features.
+        # bool_combos = generate_numeric_combinations(
+        #     n_nonzero_bounds,
+        #     k,
+        # )
+        # # creating a mask for nonzero bounds in each combination.
+        # n_combos = bool_combos.shape[0]
+        # n_arange = np.arange(n_combos, dtype = get_optimal_uintype(n_combos))
+        # bound_mask = np.zeros((n_combos, n_nonzero_bounds), dtype = np.bool_)
+        # bound_mask[n_arange[:,None], bool_combos] = True
+
+        # # mapping mask to full feature set
+        # bound_locs_2d = bound_locs[None].repeat(n_combos, axis = 0)
+        # bound_locs_2d[:,bound_locs] = ~bound_mask
+
+        # if not n:
+        #     # initialising combined_bounds_zero_mask on first iteration.
+        #     combined_bounds_zero_mask = bound_locs_2d
+        # else:
+        #     # if combined_bounds_zero_mask is already initialised, calculate the 
+        #     # Cartesian product of the already existing bounds zero mask and the new one,
+        #     # then reshape it to be 2-dimensional.
+        #     combined_bounds_zero_mask = (
+        #         np.bitwise_or(combined_bounds_zero_mask[:,None], bound_locs_2d)
+        #         .reshape(-1, n_bounds)
+        #     )
 
     # after full combined_bounds_zero_mask is generated, use it to create a new array of 
     # bounds wherein for each new combination, a new combination of variables is set to 
     # be nonzero.
-    bounds_3d = bounds[None].repeat(combined_bounds_zero_mask.shape[0], axis = 0)
+
+    bounds_3d = np.broadcast_to(bounds, (combined_bounds_zero_mask.shape[0], n_bounds, 2)).copy()
     bounds_3d[combined_bounds_zero_mask] = 0
-    return bounds_3d
+    return np.unique(bounds_3d, axis = 0)
 
 
 def get_pairwise_distance_metric(
@@ -409,6 +477,7 @@ def get_element_positions[T: (str, int, float), U: (np.number, np.str_), V: int,
     sequence: Sequence[T] | np.ndarray[tuple[W], np.dtype[U]],
     elements: Sequence[T] | np.ndarray[tuple[V], np.dtype[U]],
     sorter: Sequence[int] | np.ndarray[tuple[W], np.dtype[np.integer]] | None = None,
+    verify_presence: bool = True,
 ) -> np.ndarray[tuple[V], np.dtype[np.integer]]:
 
     """
@@ -431,6 +500,9 @@ def get_element_positions[T: (str, int, float), U: (np.number, np.str_), V: int,
     sorter : Sequence[int] or np.ndarray or None, optional
         Optional indices that sort `sequence` into ascending order. If None, the function
         will sort `sequence` automatically.
+    verify_presence : bool, default True
+        Check whether elements are present in sequence. If False, results are unreliable
+        if any element in `elements` is not present in `sequence`.
 
     Returns
     -------
@@ -440,8 +512,8 @@ def get_element_positions[T: (str, int, float), U: (np.number, np.str_), V: int,
 
     Raises
     ------
-    None explicitly, but results are unreliable if any element in `elements` is not
-    present in `sequence`.
+    ElementsNotFoundError
+        If `verify_presence` is True and any of `elements` are not found in `sequence`. 
 
     Examples
     --------
@@ -462,6 +534,15 @@ def get_element_positions[T: (str, int, float), U: (np.number, np.str_), V: int,
     array([1, 2])
     """
 
+    if verify_presence:
+        absence_mask = ~np.isin(elements, sequence)
+        if absence_mask.any():
+            raise ElementsNotFoundError(
+                'Elements at indices ' \
+                f'{", ".join(absence_mask.nonzero()[0].astype(np.str_))} ' \
+                'not found.'
+            )
+
     if sorter is None:
         sorter_array = np.argsort(sequence)
     elif isinstance(sorter, Sequence):
@@ -469,9 +550,12 @@ def get_element_positions[T: (str, int, float), U: (np.number, np.str_), V: int,
     else:
         sorter_array = sorter
 
-    return sorter_array[np.searchsorted(
-        a= sequence,
-        v = elements,
-        side = 'left',
-        sorter = sorter_array,
-    )]
+    try:
+        return sorter_array[np.searchsorted(
+            a= sequence,
+            v = elements,
+            side = 'left',
+            sorter = sorter_array,
+        )]
+    except IndexError:
+        raise ElementsNotFoundError('Elements not found.')

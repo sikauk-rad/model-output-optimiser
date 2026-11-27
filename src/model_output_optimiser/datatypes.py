@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import StrEnum
 from typing import Protocol
 
@@ -13,7 +13,8 @@ type NumpyInt = int | np.integer
 type NumpyFloat = float | np.floating
 type NumpyNumber = NumpyInt | NumpyFloat
 type SumConstraintSpecifier = tuple[Sequence[str], NumpyNumber, NumpyNumber]
-type NonzeroConstraintSpecifier = tuple[Sequence[str], NumpyInt]
+type LinearConstraintSpecifier = tuple[Mapping[str, NumpyNumber], NumpyNumber, NumpyNumber]
+type NonzeroConstraintSpecifier = tuple[Sequence[str], Iterable[NumpyInt]]
 
 
 class EstimatorProtocol[T: int](Protocol):

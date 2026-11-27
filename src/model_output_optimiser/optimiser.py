@@ -4,7 +4,8 @@ from typing import Literal, overload
 
 import numpy as np
 from scipy import optimize
-from sklearn.metrics import pairwise_distances
+from skbio.stats.composition import clr
+from sklearn.metrics import pairwise_distances_argmin_min
 from tqdm import tqdm
 
 from .datatypes import (
@@ -15,6 +16,7 @@ from .datatypes import (
     NonzeroConstraintSpecifier, 
     NumpyNumber, 
     SumConstraintSpecifier,
+    LinearConstraintSpecifier,
 )
 from .exceptions import (
     DuplicateFeatureError, 
@@ -30,6 +32,8 @@ from .utilities import (
     scale_data_to_bounds, 
     validate_bounds,
 )
+
+EPSILON = np.finfo(np.float32).tiny
 
 
 class ConstrainedEstimatorOptimiser[T: int, U: int]:
@@ -112,6 +116,8 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         variables_keys: KeysView[str],
         user_defined_features_keys: KeysView[str],
         feature_calculators_keys: KeysView[str],
+        clr_columns: list[list[str]] | None,
+        integer_constraints: list[str] | None,
     ) -> None:
 
         """
@@ -193,7 +199,48 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             sequence = self.feature_names_array,
             elements = [*feature_calculators_keys],
             sorter = self._feature_names_sorter,
+            verify_presence = False,
         )
+
+        if integer_constraints:
+            if (feature_mismatch := {*integer_constraints} - feature_set):
+                raise FeatureMismatchError(
+                    'features in trained model do not match union of ' \
+                    'user_defined_features, variable_bounds and feature_calculators: ' \
+                    f'{", ".join(feature_mismatch)}).'
+                )
+            self._integer_constraint = np.zeros(
+                self.variable_names_array.shape, 
+                dtype = np.bool_,
+            )
+            self._integer_constraint_indices = get_element_positions(
+                sequence = self.variable_names_array,
+                elements = integer_constraints,
+                sorter = self.variable_names_array.argsort(),
+                verify_presence = False,
+            )
+            self._integer_constraint[self._integer_constraint_indices] = True
+        else:
+            self._integer_constraint = None
+
+        if not clr_columns:
+            self._clr_masks = None
+            return
+
+        self._clr_masks = []
+        for clr_column_subset in clr_columns:
+            if (feature_mismatch := {*clr_column_subset} - feature_set):
+                raise FeatureMismatchError(
+                    'unrecognised features in clr_columns: ' \
+                    f'{", ".join(feature_mismatch)}).'
+                )
+            clr_mask = np.isin(
+                element = self.feature_names_array,
+                test_elements = clr_column_subset, 
+            )
+            self._clr_masks.append(clr_mask)
+        self._clr_masks = np.stack(self._clr_masks)
+        self._not_clr_mask = ~self._clr_masks.any(axis = 0)
 
 
     def _register_problem_bounds(
@@ -226,6 +273,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             sequence=self.feature_names_array, 
             elements=[*self._variables_set],
             sorter = self._feature_names_sorter,
+            verify_presence = False,
         )
         self._bounds_array = training_data_bounds.copy()
         self._bounds_array[insertion_positions] = np.array(
@@ -302,6 +350,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             sequence=self.feature_names_array, 
             elements=[*user_defined_features.keys()],
             sorter = self._feature_names_sorter,
+            verify_presence = False,
         )
         base_row[insertion_positions] = [*user_defined_features.values()]
         self.base_row = base_row
@@ -474,10 +523,27 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             return -self.model.predict(array_to_predict)
 
 
+    def _apply_clr[Y: int](
+        self,
+        X: np.ndarray[tuple[Y, int], np.dtype[np.number]],
+    ) -> np.ndarray[tuple[Y, int], np.dtype[np.floating]]:
+
+        if self._clr_masks is None:
+            return X
+
+        for clr_mask_row in self._clr_masks:
+            to_transform = X[:,clr_mask_row]
+            to_transform[to_transform == 0] += EPSILON
+            X[:,clr_mask_row] = clr(to_transform)
+            
+        return X
+
+
     @overload
     def distance_function[V: int](
         self,
         variable_values: np.ndarray[tuple[T, V], np.dtype[np.number]],
+        return_index: Literal[False] = False,
     ) -> np.ndarray[tuple[V], np.dtype[np.number]]:
 
         ...
@@ -487,7 +553,28 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
     def distance_function(
         self,
         variable_values: np.ndarray[tuple[T], np.dtype[np.number]],
+        return_index: Literal[False] = False,
     ) -> np.ndarray[tuple[Literal[1]], np.dtype[np.number]]:
+
+        ...
+
+
+    @overload
+    def distance_function[V: int](
+        self,
+        variable_values: np.ndarray[tuple[T, V], np.dtype[np.number]],
+        return_index: Literal[False] = False,
+    ) -> tuple[np.ndarray[tuple[V], np.dtype[np.number]], np.ndarray[tuple[V], np.dtype[np.integer]]]:
+
+        ...
+
+
+    @overload
+    def distance_function(
+        self,
+        variable_values: np.ndarray[tuple[T], np.dtype[np.number]],
+        return_index: Literal[False] = False,
+    ) -> tuple[np.ndarray[tuple[Literal[1]], np.dtype[np.number]], np.ndarray[tuple[Literal[1]], np.dtype[np.integer]]]:
 
         ...
 
@@ -495,6 +582,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
     def distance_function(
         self,
         variable_values,
+        return_index: bool = False,
     ):
 
         """
@@ -520,23 +608,32 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         array_to_predict = self._prepare_prediction_array(
             variable_values = variable_values,
         )
+        array_to_predict_clr = self._apply_clr(
+            array_to_predict,
+        )
         array_to_predict_scaled = scale_data_to_bounds(
-            data = array_to_predict, 
+            data = array_to_predict_clr, 
             bounds = self._bounds_array,
             copy = True,
             dtype = np.float32,
         )
-        distances = pairwise_distances(
+        distance_argmins, min_distances = pairwise_distances_argmin_min(
             X = self._training_data_scaled,
             Y = array_to_predict_scaled,
             metric = self._distance_metric,
+            axis = 0,
         )
-        return (distances.min(axis = 0) / self.n_features)[None]
+        min_distances = (min_distances / self.n_features)[None]
+        if return_index:
+            return min_distances, distance_argmins
+        else:
+            return min_distances
 
 
     def _generate_linear_constraint(
         self,
         sum_constraints: Iterable[SumConstraintSpecifier] | None,
+        linear_constraints: Iterable[LinearConstraintSpecifier] | None,
         price_constraint: NumpyNumber | None,
     ) -> optimize.LinearConstraint:
 
@@ -570,7 +667,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         variable set.
         """
 
-        linear_constraints = []
+        linear_constraints_out = []
         lower_bounds = []
         upper_bounds = []
         for variable_subset, lb, ub in (sum_constraints or []):
@@ -591,24 +688,53 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             validate_bounds(
                 lower_bound = lb,
                 upper_bound = ub,
-                lower_bound_min = self.variable_bounds_array[feature_mask, 0].sum(),
+                lower_bound_min = 0,#self.variable_bounds_array[feature_mask, 0].sum(),
                 lower_bound_max = ub,
                 upper_bound_min = lb,
-                upper_bound_max = self.variable_bounds_array[feature_mask, 1].sum(),
+                upper_bound_max = np.inf,#self.variable_bounds_array[feature_mask, 1].sum(),
                 name = f'sum constraint {variable_subset}',
             )
-            linear_constraints.append(feature_mask)
+            linear_constraints_out.append(feature_mask)
+            lower_bounds.append(lb)
+            upper_bounds.append(ub)
+
+        for variable_mapping, lb, ub in (linear_constraints or []):
+            if (unknown_features := variable_mapping.keys() - self._variables_set):
+                raise FeatureMismatchError(
+                    f'Unknown variables {", ".join(unknown_features)} in linear_constraints.'
+                )
+            feature_mask = np.isin(
+                self.variable_names_array, 
+                [*variable_mapping],
+                assume_unique = True,
+            )
+            constraint = np.zeros(feature_mask.shape, dtype = np.float32)
+            constraint[feature_mask] = np.fromiter(
+                variable_mapping.values(),
+                dtype = np.float32,
+                count = feature_mask.sum(),
+            )
+            validate_bounds(
+                lower_bound = lb,
+                upper_bound = ub,
+                lower_bound_min = 0,#self.variable_bounds_array[feature_mask, 0].sum(),
+                lower_bound_max = ub,
+                upper_bound_min = lb,
+                upper_bound_max = np.inf,#self.variable_bounds_array[feature_mask, 1].sum(),
+                name = f'linear constraint {variable_mapping.keys()}',
+            )
+            linear_constraints_out.append(constraint)
             lower_bounds.append(lb)
             upper_bounds.append(ub)
 
         if price_constraint:
-            linear_constraints.append(self._price_array)
+            linear_constraints_out.append(self._price_array)
             lower_bounds.append(0)
             upper_bounds.append(price_constraint)
 
-        if linear_constraints:
+        if linear_constraints_out:
             self._linear_constraint = optimize.LinearConstraint(
-                np.stack(linear_constraints),
+                np.stack(linear_constraints_out),
                 lb = np.array(lower_bounds, dtype = np.float32),
                 ub = np.array(upper_bounds, dtype = np.float32),
             )
@@ -629,7 +755,8 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         Parameters
         ----------
         nonzero_constraints : iterable of tuple or None
-            Iterable of (feature_names, min_nonzero) specifying nonzero constraints.
+            Iterable of (feature_names, Iterable of (min_nonzero)) specifying nonzero 
+            constraints.
 
         Returns
         -------
@@ -641,16 +768,16 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         -----
         If no nonzero constraints are provided, a single combination is returned.
         """
+        if not nonzero_constraints:
+            self._bounds_combinations  = self.variable_bounds_array[None]
+            return self._bounds_combinations
 
-        if nonzero_constraints:
-            self._bounds_combinations = generate_bounds_combinations(
-                bounds = self.variable_bounds_array,
-                nonzero_constraints = nonzero_constraints,
-                feature_names = self.variable_names_array,
-                dtype = np.float32,
-            )
-        else:
-            self._bounds_combinations = self.variable_bounds_array[None]
+        self._bounds_combinations = generate_bounds_combinations(
+            bounds = self.variable_bounds_array,
+            nonzero_constraints = nonzero_constraints,
+            feature_names = self.variable_names_array,
+            dtype = np.float32,
+        )            
         return self._bounds_combinations
 
 
@@ -700,9 +827,12 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         variable_prices: Mapping[str, NumpyNumber],
         minimise_output: bool,
         sum_constraints: Iterable[SumConstraintSpecifier] | None = None,
+        linear_constraints: Iterable[LinearConstraintSpecifier] | None = None,
         nonzero_constraints: Iterable[NonzeroConstraintSpecifier] | None = None,
+        integer_constraints: Iterable[str] | None = None,
         price_constraint: NumpyNumber | None = None,
         max_distance_constraint: NumpyNumber | None = None,
+        clr_columns: Iterable[Iterable[str]] | None = None,
     ) -> None:
 
         """
@@ -729,7 +859,8 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             Iterable of (variable_names, lower_bound, upper_bound) specifying sum 
             constraints.
         nonzero_constraints : iterable of tuple, optional
-            Iterable of (feature_names, min_nonzero) specifying nonzero constraints.
+            Iterable of (feature_names, Iterable of min_nonzero) specifying nonzero 
+            constraints.
         price_constraint : NumpyNumber, optional
             Upper bound on the total price of variables.
         max_distance_constraint : NumpyNumber, optional
@@ -752,7 +883,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             )
 
         self.model = model
-        self.training_data = training_data
+        self.training_data = training_data.copy()
         self.feature_calculators = feature_calculators
         self.user_defined_features = user_defined_features
         self.feature_calculators = feature_calculators
@@ -760,10 +891,12 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         self.variable_prices = variable_prices
         self.minimise_output = minimise_output
         self.price_constraint = price_constraint
-        self.sum_constraints = sum_constraints
-        self.nonzero_constraints = nonzero_constraints
+        self.sum_constraints = [*sum_constraints] if sum_constraints else None
+        self.linear_constraints = [*linear_constraints] if linear_constraints else None
+        self.nonzero_constraints = [*nonzero_constraints] if nonzero_constraints else None
         self.max_distance_constraint = max_distance_constraint
-
+        self.integer_constraints = [*integer_constraints] if integer_constraints else None
+        self.clr_columns = [*map(list, clr_columns)] if clr_columns else None
 
         self._verify_and_register_feature_names(
             model = self.model,
@@ -771,12 +904,16 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
             variables_keys = self.variable_bounds.keys(),
             user_defined_features_keys = self.user_defined_features.keys(),
             feature_calculators_keys = self.feature_calculators.keys(),
+            clr_columns = self.clr_columns,
+            integer_constraints = self.integer_constraints,
         )
         self._distance_metric = get_pairwise_distance_metric(
             data = self.training_data,
         )
+
+        training_data_clr = self._apply_clr(self.training_data)
         self._training_data_bounds = get_data_bounds(
-            data = self.training_data,
+            data = training_data_clr,
             dtype = np.float32,
         )
 
@@ -786,7 +923,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         )
 
         self._training_data_scaled = scale_data_to_bounds(
-            data = training_data,
+            data = training_data_clr,
             bounds = self._bounds_array,
             copy = True,
             dtype = np.float32,
@@ -796,11 +933,13 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         self._create_base_row(user_defined_features = user_defined_features)
 
         self._constraints = []
-        if (linear_constraint := self._generate_linear_constraint(
+        linear_constraint_out = self._generate_linear_constraint(
             sum_constraints = sum_constraints,
             price_constraint = price_constraint,
-        )):
-            self._constraints.append(linear_constraint)
+            linear_constraints = linear_constraints,
+        )
+        if linear_constraint_out:
+            self._constraints.append(linear_constraint_out)
 
         if (distance_constraint := self._generate_distance_constraint(
             max_distance_constraint = max_distance_constraint
@@ -901,6 +1040,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
         for n, bounds_combination in tqdm(
             enumerate(self._bounds_combinations),
             desc = 'iterating through bounds combinations',
+            total = self._bounds_combinations.shape[0],
         ):
             if display and n:
                 print('\n\nNEXT BOUNDS COMBINATION')
@@ -913,7 +1053,7 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
                 polish = False,
                 updating = 'deferred',
                 vectorized = True,
-                integrality = None,
+                integrality = self._integer_constraint,
                 workers = 1,
                 strategy = strategy,
                 init = initial_configuration,
@@ -925,5 +1065,8 @@ class ConstrainedEstimatorOptimiser[T: int, U: int]:
 
         if return_all_results:
             return results
-        else:
+        successful_experiments = [result for result in results if result.success]
+        if not successful_experiments:
             return min(results, key = op.attrgetter('fun'))
+        else:
+            return min(successful_experiments, key = op.attrgetter('fun'))

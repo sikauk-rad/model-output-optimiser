@@ -1,4 +1,11 @@
-class FeatureMismatchError(KeyError):
+class ModelOutputOptimiserBaseError(Exception):
+    """
+    Base module error.
+    """
+    ...
+
+
+class FeatureMismatchError(KeyError, ModelOutputOptimiserBaseError):
     """
     Raised when there is a mismatch between expected and provided feature names.
 
@@ -10,7 +17,7 @@ class FeatureMismatchError(KeyError):
     ...
 
 
-class NoFeatureNamesError(TypeError):
+class NoFeatureNamesError(TypeError, ModelOutputOptimiserBaseError):
     """
     Raised when feature names are required but not provided.
 
@@ -22,7 +29,7 @@ class NoFeatureNamesError(TypeError):
     ...
 
 
-class DuplicateFeatureError(ValueError):
+class DuplicateFeatureError(ValueError, ModelOutputOptimiserBaseError):
     """
     Raised when duplicate feature names are detected.
 
@@ -34,7 +41,7 @@ class DuplicateFeatureError(ValueError):
     ...
 
 
-class BoundError(ValueError):
+class BoundError(ValueError, ModelOutputOptimiserBaseError):
     """
     Raised when a value violates specified bounds or constraints.
 
@@ -46,7 +53,7 @@ class BoundError(ValueError):
     ...
 
 
-class ShapeError(ValueError):
+class ShapeError(ValueError, ModelOutputOptimiserBaseError):
     """
     Raised when an array or input has an unexpected or invalid shape.
 
@@ -56,3 +63,21 @@ class ShapeError(ValueError):
     matrices.
     """
     ...
+
+
+class ElementsNotFoundError(KeyError, ModelOutputOptimiserBaseError):
+    """
+    Raised when elements are not found in a parent sequence.
+
+    Notes
+    -----
+    This exception is typically raised by the utilities.get_element_positions function if
+    verify_presence = True.
+    """
+
+
+class NConstraintsError(ValueError, ModelOutputOptimiserBaseError):
+    """
+    Raised when no elements are found to constraint.
+    
+    """
